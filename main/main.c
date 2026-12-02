@@ -11,18 +11,22 @@
 #include <stdlib.h>
 
 // ---- Test frames (real camera crops, 800x600) ----
-#define FRAME(n) \
+// Each frame is split losslessly into two JPEG slices (jpegtran -crop),
+// so the two cores can decode one frame in parallel.
+#define SLICE(n) \
     extern const uint8_t n##_start[] asm("_binary_" #n "_jpg_start"); \
     extern const uint8_t n##_end[]   asm("_binary_" #n "_jpg_end");
+#define FRAME(n) SLICE(n##_top) SLICE(n##_bot)
 
 FRAME(crop_gray_q50_00)  FRAME(crop_gray_q50_01)  FRAME(crop_gray_q50_02)
 FRAME(crop_gray_q50_03)  FRAME(crop_gray_q50_04)
 FRAME(crop_color_q50_00) FRAME(crop_color_q50_01) FRAME(crop_color_q50_02)
 FRAME(crop_color_q50_03) FRAME(crop_color_q50_04)
 
-typedef struct { const char *name; const uint8_t *start, *end; } frame_t;
+typedef struct { const uint8_t *start, *end; } jpg_t;
+typedef struct { const char *name; jpg_t top, bot; } frame_t;
 
-#define F(n) { #n, n##_start, n##_end }
+#define F(n) { #n, { n##_top_start, n##_top_end }, { n##_bot_start, n##_bot_end } }
 static const frame_t frames[] = {
     F(crop_gray_q50_00),  F(crop_gray_q50_01),  F(crop_gray_q50_02),
     F(crop_gray_q50_03),  F(crop_gray_q50_04),
@@ -31,47 +35,77 @@ static const frame_t frames[] = {
 };
 #define N_FRAMES (sizeof(frames) / sizeof(frames[0]))
 
+#define USE_COLOR 0   // loop only one kind: 1 = the 5 color frames, 0 = the 5 gray frames
+#define SET_FIRST (USE_COLOR ? 5 : 0)
+#define SET_N     5
+
 #define VIDEO_W 800
 #define VIDEO_H 600
-#define VIDEO_X 0   // video on the left, one 224 px control strip on the right
+#define VIDEO_X 0     // video on the left, one 224 px control strip on the right
+#define SPLIT_Y 336   // top slice rows (core 1); core 0 is slower, so it gets fewer
 
 static esp_lcd_panel_handle_t panel;
 #define N_FB 3
 static uint16_t *fb[N_FB];   // triple buffering: one on screen, one queued, one being decoded
 
 #define BLOCK_MAX (VIDEO_W * 16 * 2)   // one strip: up to 16 rows of RGB565
-static uint8_t *block;                 // strip buffer, in fast internal RAM
-static int64_t copy_us;                // time spent copying strips (for the stats)
 
-// Decode one frame into the video region of dst.
+// One slice of work for one core
+typedef struct {
+    jpeg_dec_handle_t dec;   // each core has its own decoder
+    uint8_t *block;          // and its own strip buffer, in fast internal RAM
+    const jpg_t *jpg;
+    uint16_t *dst;
+    int y0, h;               // where the slice goes, and how tall it must be
+    jpeg_error_t err;
+    int64_t us, copy_us;     // timings for the stats
+} job_t;
+
+// Decode one slice into rows y0..y0+h of dst.
 // CPU copy on purpose: a DMA copy here starved the screen of PSRAM bandwidth.
-static jpeg_error_t decode_into(jpeg_dec_handle_t dec, const frame_t *f, uint16_t *dst)
+static void decode_slice(job_t *j)
 {
-    jpeg_dec_io_t io = { .inbuf = (uint8_t *)f->start, .inbuf_len = f->end - f->start };
+    int64_t t0 = esp_timer_get_time();
+    j->copy_us = 0;
+    jpeg_dec_io_t io = { .inbuf = (uint8_t *)j->jpg->start, .inbuf_len = j->jpg->end - j->jpg->start };
     jpeg_dec_header_info_t info;
 
-    jpeg_error_t err = jpeg_dec_parse_header(dec, &io, &info);
-    if (err != JPEG_ERR_OK) return err;
-    if (info.width != VIDEO_W || info.height != VIDEO_H) return JPEG_ERR_INVALID_PARAM;
+    j->err = jpeg_dec_parse_header(j->dec, &io, &info);
+    if (j->err != JPEG_ERR_OK) goto out;
+    if (info.width != VIDEO_W || info.height != j->h) { j->err = JPEG_ERR_INVALID_PARAM; goto out; }
 
     int len = 0, count = 0;
-    jpeg_dec_get_outbuf_len(dec, &len);
-    jpeg_dec_get_process_count(dec, &count);
-    if (len > BLOCK_MAX) return JPEG_ERR_NO_MEM;
+    jpeg_dec_get_outbuf_len(j->dec, &len);
+    jpeg_dec_get_process_count(j->dec, &count);
+    if (len > BLOCK_MAX) { j->err = JPEG_ERR_NO_MEM; goto out; }
 
-    io.outbuf = block;
-    int y = 0;
+    io.outbuf = j->block;
+    int y = j->y0;
     for (int i = 0; i < count; i++) {
-        err = jpeg_dec_process(dec, &io);               // decode one strip
-        if (err != JPEG_ERR_OK) return err;
+        j->err = jpeg_dec_process(j->dec, &io);         // decode one strip
+        if (j->err != JPEG_ERR_OK) goto out;
         int rows = io.out_size / (VIDEO_W * 2);
         int64_t c0 = esp_timer_get_time();
         for (int r = 0; r < rows; r++, y++)              // copy each row into place
-            memcpy(dst + y * EXAMPLE_LCD_H_RES + VIDEO_X,
-                   block + r * VIDEO_W * 2, VIDEO_W * 2);
-        copy_us += esp_timer_get_time() - c0;
+            memcpy(j->dst + y * EXAMPLE_LCD_H_RES + VIDEO_X,
+                   j->block + r * VIDEO_W * 2, VIDEO_W * 2);
+        j->copy_us += esp_timer_get_time() - c0;
     }
-    return JPEG_ERR_OK;
+out:
+    j->us = esp_timer_get_time() - t0;
+}
+
+// ---- Core 0 helper: decodes the bottom slice when told to ----
+static job_t job0, job1;
+static SemaphoreHandle_t go0, done0;
+
+static void worker_task(void *arg)
+{
+    for (;;) {
+        xSemaphoreTake(go0, portMAX_DELAY);
+        decode_slice(&job0);
+        xSemaphoreGive(done0);
+    }
 }
 
 static SemaphoreHandle_t vsync_sem;
@@ -105,56 +139,78 @@ static void stats(const char *label, int64_t *v, int n)
 }
 
 #define N_RUNS 300
-static int64_t t_decode[N_RUNS], t_copy[N_RUNS], t_wait[N_RUNS], t_total[N_RUNS];
-static int64_t t_gray[N_RUNS], t_color[N_RUNS];
+static int64_t t_top[N_RUNS], t_bot[N_RUNS], t_copy[N_RUNS], t_join[N_RUNS];
+static int64_t t_total[N_RUNS], t_gray[N_RUNS], t_color[N_RUNS];
 
 static void bench_task(void *arg)
 {
-    jpeg_dec_handle_t dec = arg;
     int back = 1;                       // fb[0] is on screen at start
     int n_gray = 0, n_color = 0, n_err = 0;
     uint32_t queued_at = vsync_count;   // refresh count when we last queued a frame
     int64_t start = esp_timer_get_time();
 
     for (int n = 0; n < N_RUNS; n++) {
-        const frame_t *f = &frames[n % N_FRAMES];
-        copy_us = 0;
+        const frame_t *f = &frames[SET_FIRST + n % SET_N];
         int64_t t0 = esp_timer_get_time();
-        if (decode_into(dec, f, fb[back]) != JPEG_ERR_OK) n_err++;
+
+        // Core 0 takes the bottom slice, this core (1) takes the top
+        job0.jpg = &f->bot; job0.dst = fb[back];
+        job1.jpg = &f->top; job1.dst = fb[back];
+        xSemaphoreGive(go0);
+        decode_slice(&job1);
         int64_t t1 = esp_timer_get_time();
+        xSemaphoreTake(done0, portMAX_DELAY);           // wait for core 0 to finish
+        int64_t t2 = esp_timer_get_time();
+        if (job0.err != JPEG_ERR_OK || job1.err != JPEG_ERR_OK) n_err++;
 
         // Only queue once the last queued frame is on screen.
-        // Decode takes ~3 refreshes, so this almost never waits.
+        // Decode takes ~2 refreshes, so this almost never waits.
         while (vsync_count == queued_at)
             xSemaphoreTake(vsync_sem, pdMS_TO_TICKS(50));
         esp_lcd_panel_draw_bitmap(panel, 0, 0, EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES, fb[back]);
         queued_at = vsync_count;
-        int64_t t2 = esp_timer_get_time();
+        int64_t t3 = esp_timer_get_time();
 
-        t_decode[n] = t1 - t0 - copy_us;
-        t_copy[n]   = copy_us;
-        t_wait[n]   = t2 - t1;
-        t_total[n]  = t2 - t0;
-        if (strstr(f->name, "gray")) t_gray[n_gray++] = t1 - t0;
-        else                         t_color[n_color++] = t1 - t0;
+        t_top[n]   = job1.us;
+        t_bot[n]   = job0.us;
+        t_copy[n]  = job0.copy_us + job1.copy_us;
+        t_join[n]  = t2 - t1;
+        t_total[n] = t3 - t0;
+        if (strstr(f->name, "gray")) t_gray[n_gray++] = t2 - t0;
+        else                         t_color[n_color++] = t2 - t0;
         back = (back + 1) % N_FB;       // next buffer: not on screen, not queued
     }
 
     int64_t elapsed = esp_timer_get_time() - start;
     printf("errors %d, %.2f fps over %d frames\n", n_err, N_RUNS * 1e6 / elapsed, N_RUNS);
-    stats("decode", t_decode, N_RUNS);
+    stats("top/c1", t_top, N_RUNS);
+    stats("bot/c0", t_bot, N_RUNS);
     stats("copy", t_copy, N_RUNS);
-    stats("wait", t_wait, N_RUNS);
+    stats("join", t_join, N_RUNS);
     stats("total", t_total, N_RUNS);
-    stats("gray", t_gray, n_gray);
-    stats("color", t_color, n_color);
+    if (n_gray)  stats("gray", t_gray, n_gray);
+    if (n_color) stats("color", t_color, n_color);
     vTaskDelete(NULL);
+}
+
+static bool job_init(job_t *j, int y0, int h)
+{
+    jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+    config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    config.block_enable = true;
+    if (jpeg_dec_open(&config, &j->dec) != JPEG_ERR_OK) return false;
+    j->block = heap_caps_aligned_alloc(16, BLOCK_MAX, MALLOC_CAP_INTERNAL);
+    j->y0 = y0;
+    j->h = h;
+    return j->block != NULL;
 }
 
 void app_main(void)
 {
     for (int i = 0; i < N_FRAMES; i++)
-        printf("%-18s %6d B\n", frames[i].name, (int)(frames[i].end - frames[i].start));
+        printf("%-18s %6d + %6d B\n", frames[i].name,
+               (int)(frames[i].top.end - frames[i].top.start),
+               (int)(frames[i].bot.end - frames[i].bot.start));
 
     DEV_I2C_Init();
     IO_EXTENSION_Init();
@@ -168,19 +224,18 @@ void app_main(void)
     size_t fb_bytes = EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES * 2;
     for (int i = 0; i < N_FB; i++) memset(fb[i], 0, fb_bytes);
 
-    // Open the decoder once, in strip (block) mode
-    jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
-    config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
-    config.block_enable = true;
-    jpeg_dec_handle_t dec = NULL;
-    if (jpeg_dec_open(&config, &dec) != JPEG_ERR_OK) { printf("decoder open failed\n"); return; }
-
-    block = heap_caps_aligned_alloc(16, BLOCK_MAX, MALLOC_CAP_INTERNAL);
-    if (block == NULL) { printf("block alloc failed\n"); return; }
+    // One decoder + strip buffer per core
+    if (!job_init(&job1, 0, SPLIT_Y) || !job_init(&job0, SPLIT_Y, VIDEO_H - SPLIT_Y)) {
+        printf("decoder setup failed\n");
+        return;
+    }
 
     vsync_sem = xSemaphoreCreateBinary();
+    go0 = xSemaphoreCreateBinary();
+    done0 = xSemaphoreCreateBinary();
     esp_lcd_rgb_panel_event_callbacks_t cbs = { .on_bounce_frame_finish = on_frame_done };
     esp_lcd_rgb_panel_register_event_callbacks(panel, &cbs, NULL);
 
-    xTaskCreatePinnedToCore(bench_task, "bench", 8192, dec, 5, NULL, 1);   // core 1
+    xTaskCreatePinnedToCore(worker_task, "dec0", 8192, NULL, 5, NULL, 0);   // core 0
+    xTaskCreatePinnedToCore(bench_task, "bench", 8192, NULL, 5, NULL, 1);   // core 1
 }
