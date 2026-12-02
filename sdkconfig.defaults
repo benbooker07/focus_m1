@@ -12,3 +12,9 @@ CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 
 CONFIG_PARTITION_TABLE_CUSTOM=y
+
+# Speed: bigger data cache with 64-byte lines (Espressif's advice for RGB screens)
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# Core 1 is the dedicated decode core; it never idles, so don't watchdog its idle task
+# CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1 is not set

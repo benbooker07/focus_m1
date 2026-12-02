@@ -1,5 +1,10 @@
 idf_component_register(
     SRCS "main.c"
     INCLUDE_DIRS "."
-    EMBED_FILES "test.jpg" "gray_480.jpg" "gray_800.jpg" "gray_1024.jpg" "crop_512.jpg" "crop_1024.jpg")
+    EMBED_FILES 
+            "frames/crop_gray_q50_00.jpg" "frames/crop_gray_q50_01.jpg"
+            "frames/crop_gray_q50_02.jpg" "frames/crop_gray_q50_03.jpg"
+            "frames/crop_gray_q50_04.jpg" "frames/crop_color_q50_00.jpg"
+            "frames/crop_color_q50_01.jpg" "frames/crop_color_q50_02.jpg"
+            "frames/crop_color_q50_03.jpg" "frames/crop_color_q50_04.jpg")
 
