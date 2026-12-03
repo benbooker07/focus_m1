@@ -10,39 +10,31 @@
 #include "freertos/semphr.h"
 #include <stdlib.h>
 
-// ---- Test frames (real camera crops, 800x600) ----
+// ---- Test frames (real camera crops, 800x600, gray q50) ----
 // Each frame is split losslessly into two JPEG slices (jpegtran -crop),
-// so the two cores can decode one frame in parallel.
+// once per split point under test. Core 1 decodes the top, core 0 the bottom.
 #define SLICE(n) \
     extern const uint8_t n##_start[] asm("_binary_" #n "_jpg_start"); \
     extern const uint8_t n##_end[]   asm("_binary_" #n "_jpg_end");
-#define FRAME(n) SLICE(n##_top) SLICE(n##_bot)
+#define DECL(i, S) SLICE(crop_gray_q50_##i##_s##S##_top) SLICE(crop_gray_q50_##i##_s##S##_bot)
+#define DECL_SET(S) DECL(00, S) DECL(01, S) DECL(02, S) DECL(03, S) DECL(04, S)
 
-FRAME(crop_gray_q50_00)  FRAME(crop_gray_q50_01)  FRAME(crop_gray_q50_02)
-FRAME(crop_gray_q50_03)  FRAME(crop_gray_q50_04)
-FRAME(crop_color_q50_00) FRAME(crop_color_q50_01) FRAME(crop_color_q50_02)
-FRAME(crop_color_q50_03) FRAME(crop_color_q50_04)
+DECL_SET(312) DECL_SET(320) DECL_SET(328) DECL_SET(336) DECL_SET(344)
 
 typedef struct { const uint8_t *start, *end; } jpg_t;
-typedef struct { const char *name; jpg_t top, bot; } frame_t;
+typedef struct { jpg_t top, bot; } frame_t;
+#define SET_N 5
+typedef struct { int split; frame_t f[SET_N]; } set_t;   // split = top slice rows
 
-#define F(n) { #n, { n##_top_start, n##_top_end }, { n##_bot_start, n##_bot_end } }
-static const frame_t frames[] = {
-    F(crop_gray_q50_00),  F(crop_gray_q50_01),  F(crop_gray_q50_02),
-    F(crop_gray_q50_03),  F(crop_gray_q50_04),
-    F(crop_color_q50_00), F(crop_color_q50_01), F(crop_color_q50_02),
-    F(crop_color_q50_03), F(crop_color_q50_04),
-};
-#define N_FRAMES (sizeof(frames) / sizeof(frames[0]))
-
-#define USE_COLOR 0   // loop only one kind: 1 = the 5 color frames, 0 = the 5 gray frames
-#define SET_FIRST (USE_COLOR ? 5 : 0)
-#define SET_N     5
+#define FR(i, S) { { crop_gray_q50_##i##_s##S##_top_start, crop_gray_q50_##i##_s##S##_top_end }, \
+                   { crop_gray_q50_##i##_s##S##_bot_start, crop_gray_q50_##i##_s##S##_bot_end } }
+#define SET(S) { S, { FR(00, S), FR(01, S), FR(02, S), FR(03, S), FR(04, S) } }
+static const set_t sets[] = { SET(312), SET(320), SET(328), SET(336), SET(344) };
+#define N_SETS (sizeof(sets) / sizeof(sets[0]))
 
 #define VIDEO_W 800
 #define VIDEO_H 600
 #define VIDEO_X 0     // video on the left, one 224 px control strip on the right
-#define SPLIT_Y 336   // top slice rows (core 1); core 0 is slower, so it gets fewer
 
 static esp_lcd_panel_handle_t panel;
 #define N_FB 3
@@ -122,95 +114,74 @@ static bool IRAM_ATTR on_frame_done(esp_lcd_panel_handle_t p,
     return woken == pdTRUE;
 }
 
-static int cmp_i64(const void *a, const void *b)
-{
-    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
-    return (x > y) - (x < y);
-}
+#define N_RUNS 150   // frames per split point
+static int64_t t_top[N_RUNS], t_bot[N_RUNS], t_join[N_RUNS];
 
-// Print mean / p50 / p95 of n samples (in microseconds), as ms
-static void stats(const char *label, int64_t *v, int n)
+static double mean_ms(const int64_t *v, int n)
 {
     int64_t sum = 0;
     for (int i = 0; i < n; i++) sum += v[i];
-    qsort(v, n, sizeof(v[0]), cmp_i64);
-    printf("%-8s mean %6.1f  p50 %6.1f  p95 %6.1f ms\n", label,
-           sum / 1000.0 / n, v[n / 2] / 1000.0, v[n * 95 / 100] / 1000.0);
+    return sum / 1000.0 / n;
 }
-
-#define N_RUNS 300
-static int64_t t_top[N_RUNS], t_bot[N_RUNS], t_copy[N_RUNS], t_join[N_RUNS];
-static int64_t t_total[N_RUNS], t_gray[N_RUNS], t_color[N_RUNS];
 
 static void bench_task(void *arg)
 {
     int back = 1;                       // fb[0] is on screen at start
-    int n_gray = 0, n_color = 0, n_err = 0;
     uint32_t queued_at = vsync_count;   // refresh count when we last queued a frame
-    int64_t start = esp_timer_get_time();
 
-    for (int n = 0; n < N_RUNS; n++) {
-        const frame_t *f = &frames[SET_FIRST + n % SET_N];
-        int64_t t0 = esp_timer_get_time();
+    for (int s = 0; s < N_SETS; s++) {
+        const set_t *set = &sets[s];
+        job1.y0 = 0;          job1.h = set->split;             // core 1: top
+        job0.y0 = set->split; job0.h = VIDEO_H - set->split;   // core 0: bottom
+        int n_err = 0;
+        int64_t start = esp_timer_get_time();
 
-        // Core 0 takes the bottom slice, this core (1) takes the top
-        job0.jpg = &f->bot; job0.dst = fb[back];
-        job1.jpg = &f->top; job1.dst = fb[back];
-        xSemaphoreGive(go0);
-        decode_slice(&job1);
-        int64_t t1 = esp_timer_get_time();
-        xSemaphoreTake(done0, portMAX_DELAY);           // wait for core 0 to finish
-        int64_t t2 = esp_timer_get_time();
-        if (job0.err != JPEG_ERR_OK || job1.err != JPEG_ERR_OK) n_err++;
+        for (int n = 0; n < N_RUNS; n++) {
+            const frame_t *f = &set->f[n % SET_N];
 
-        // Only queue once the last queued frame is on screen.
-        // Decode takes ~2 refreshes, so this almost never waits.
-        while (vsync_count == queued_at)
-            xSemaphoreTake(vsync_sem, pdMS_TO_TICKS(50));
-        esp_lcd_panel_draw_bitmap(panel, 0, 0, EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES, fb[back]);
-        queued_at = vsync_count;
-        int64_t t3 = esp_timer_get_time();
+            job0.jpg = &f->bot; job0.dst = fb[back];
+            job1.jpg = &f->top; job1.dst = fb[back];
+            xSemaphoreGive(go0);
+            decode_slice(&job1);
+            int64_t t1 = esp_timer_get_time();
+            xSemaphoreTake(done0, portMAX_DELAY);       // wait for core 0 to finish
+            int64_t t2 = esp_timer_get_time();
+            if (job0.err != JPEG_ERR_OK || job1.err != JPEG_ERR_OK) n_err++;
 
-        t_top[n]   = job1.us;
-        t_bot[n]   = job0.us;
-        t_copy[n]  = job0.copy_us + job1.copy_us;
-        t_join[n]  = t2 - t1;
-        t_total[n] = t3 - t0;
-        if (strstr(f->name, "gray")) t_gray[n_gray++] = t2 - t0;
-        else                         t_color[n_color++] = t2 - t0;
-        back = (back + 1) % N_FB;       // next buffer: not on screen, not queued
+            // Only queue once the last queued frame is on screen
+            while (vsync_count == queued_at)
+                xSemaphoreTake(vsync_sem, pdMS_TO_TICKS(50));
+            esp_lcd_panel_draw_bitmap(panel, 0, 0, EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES, fb[back]);
+            queued_at = vsync_count;
+
+            t_top[n] = job1.us; t_bot[n] = job0.us; t_join[n] = t2 - t1;
+            back = (back + 1) % N_FB;   // next buffer: not on screen, not queued
+        }
+
+        int64_t elapsed = esp_timer_get_time() - start;
+        printf("split %d/%d: %5.2f fps  core1 %5.1f  core0 %5.1f  join %4.1f ms  errors %d\n",
+               set->split, VIDEO_H - set->split, N_RUNS * 1e6 / elapsed,
+               mean_ms(t_top, N_RUNS), mean_ms(t_bot, N_RUNS), mean_ms(t_join, N_RUNS), n_err);
     }
-
-    int64_t elapsed = esp_timer_get_time() - start;
-    printf("errors %d, %.2f fps over %d frames\n", n_err, N_RUNS * 1e6 / elapsed, N_RUNS);
-    stats("top/c1", t_top, N_RUNS);
-    stats("bot/c0", t_bot, N_RUNS);
-    stats("copy", t_copy, N_RUNS);
-    stats("join", t_join, N_RUNS);
-    stats("total", t_total, N_RUNS);
-    if (n_gray)  stats("gray", t_gray, n_gray);
-    if (n_color) stats("color", t_color, n_color);
     vTaskDelete(NULL);
 }
 
-static bool job_init(job_t *j, int y0, int h)
+static bool job_init(job_t *j)
 {
     jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
     config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
     config.block_enable = true;
     if (jpeg_dec_open(&config, &j->dec) != JPEG_ERR_OK) return false;
     j->block = heap_caps_aligned_alloc(16, BLOCK_MAX, MALLOC_CAP_INTERNAL);
-    j->y0 = y0;
-    j->h = h;
     return j->block != NULL;
 }
 
 void app_main(void)
 {
-    for (int i = 0; i < N_FRAMES; i++)
-        printf("%-18s %6d + %6d B\n", frames[i].name,
-               (int)(frames[i].top.end - frames[i].top.start),
-               (int)(frames[i].bot.end - frames[i].bot.start));
+    for (int s = 0; s < N_SETS; s++)
+        printf("split %d: frame 0 = %d + %d B\n", sets[s].split,
+               (int)(sets[s].f[0].top.end - sets[s].f[0].top.start),
+               (int)(sets[s].f[0].bot.end - sets[s].f[0].bot.start));
 
     DEV_I2C_Init();
     IO_EXTENSION_Init();
@@ -225,7 +196,7 @@ void app_main(void)
     for (int i = 0; i < N_FB; i++) memset(fb[i], 0, fb_bytes);
 
     // One decoder + strip buffer per core
-    if (!job_init(&job1, 0, SPLIT_Y) || !job_init(&job0, SPLIT_Y, VIDEO_H - SPLIT_Y)) {
+    if (!job_init(&job1) || !job_init(&job0)) {
         printf("decoder setup failed\n");
         return;
     }
